@@ -1,4 +1,3 @@
-import asyncio
 import shutil
 import tempfile
 import zipfile
@@ -6,9 +5,9 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from starlette.background import BackgroundTask
 from opentele.api import UseCurrentSession
 from opentele.td import TDesktop
+from starlette.background import BackgroundTask
 
 app = FastAPI(title="tdata to session converter")
 
@@ -30,19 +29,22 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
         zf.extractall(dest_dir)
 
 
-def find_tdata_dir(base: Path) -> Path:
+def find_candidate_tdata_dirs(base: Path) -> list[Path]:
+    candidates: list[Path] = []
     if (base / "key_datas").is_file():
-        return base
+        candidates.append(base)
+    for p in base.rglob("key_datas"):
+        if p.is_file() and p.parent not in candidates:
+            candidates.append(p.parent)
+    candidates.sort(key=lambda p: (len(p.parts), str(p)), reverse=True)
+    return candidates
 
-    candidates = [p.parent for p in base.rglob("key_datas") if p.is_file()]
-    if not candidates:
-        raise ValueError(
-            "key_datas bulunamadı. Zip içinde bozuk/farklı dosya adları "
-            "(ör. settingss veya ...s) olabilir."
-        )
 
-    candidates.sort(key=lambda p: len(p.parts), reverse=True)
-    return candidates[0]
+def has_account_dirs(tdata_dir: Path) -> bool:
+    for entry in tdata_dir.iterdir():
+        if entry.is_dir() and len(entry.name) == 16:
+            return True
+    return False
 
 
 @app.post("/convert")
@@ -69,24 +71,42 @@ async def convert_tdata(file: UploadFile = File(...)):
         extract_dir.mkdir(parents=True, exist_ok=True)
         safe_extract_zip(zip_path, extract_dir)
 
-        src_tdata = find_tdata_dir(extract_dir)
-        staged_tdata = tmp_root / "tdata"
-        shutil.copytree(src_tdata, staged_tdata)
+        candidates = find_candidate_tdata_dirs(extract_dir)
+        if not candidates:
+            raise ValueError("Zip içinde key_datas bulunamadı.")
 
-        tdesk = TDesktop(str(staged_tdata))
-        if not tdesk.isLoaded():
-            raise ValueError(
-                "TDesktop oturumu yüklenemedi (isLoaded() == False). "
-                "Klasör eksik, bozuk veya 2FA/format uyumsuz olabilir."
-            )
+        tdesk = None
+        errors: list[str] = []
+
+        for idx, cand in enumerate(candidates):
+            staged_tdata = tmp_root / f"tdata_{idx}"
+            shutil.copytree(cand, staged_tdata)
+            try:
+                candidate_tdesk = TDesktop(str(staged_tdata))
+                loaded = candidate_tdesk.isLoaded()
+                accounts = getattr(candidate_tdesk, "accounts", None)
+                if loaded or accounts or has_account_dirs(staged_tdata):
+                    tdesk = candidate_tdesk
+                    break
+                errors.append(f"{cand.name}: hesap yüklenmedi (isLoaded=False)")
+            except Exception as exc:
+                errors.append(f"{cand.name}: {exc}")
+
+        if tdesk is None:
+            raise ValueError("Hiçbir tdata klasöründen hesap yüklenemedi. " + " | ".join(errors))
 
         out_base = tmp_root / "hesap"
-        client = await tdesk.ToTelethon(session=str(out_base), flag=UseCurrentSession)
+        try:
+            client = await tdesk.ToTelethon(session=str(out_base), flag=UseCurrentSession)
+        except Exception as exc:
+            raise ValueError(f"ToTelethon dönüşümü başarısız: {exc}")
+
+        authorized = False
+        me = None
         try:
             await client.connect()
+            authorized = await client.is_user_authorized()
             me = await client.get_me()
-            if me is None:
-                raise ValueError("Oturum doğrulaması başarısız (get_me() None döndü).")
         finally:
             await client.disconnect()
 
@@ -94,12 +114,16 @@ async def convert_tdata(file: UploadFile = File(...)):
         if not session_file.exists():
             raise ValueError(".session dosyası üretilemedi.")
 
-        # İstek tamamlandıktan sonra geçici klasörü temizle
+        status_header = "valid" if (authorized and me is not None) else "unauthorized"
         cleanup = BackgroundTask(shutil.rmtree, tmp_root, ignore_errors=True)
         return FileResponse(
             path=str(session_file),
             filename="hesap.session",
             media_type="application/octet-stream",
+            headers={
+                "X-Session-Status": status_header,
+                "X-Authorized": str(authorized).lower(),
+            },
             background=cleanup,
         )
     except HTTPException:
